@@ -1,0 +1,10 @@
+{
+  "name": "RepoServerRefreshFork",
+  "version_number": "1.0.101",
+  "website_url": "https://github.com/FoldingSolid/RefreshServerListRepoFork",
+  "description": "A fork of xTextured's RefreshServerList. Adds a button to refresh servers in the server-list, QOL Mod.",
+  "dependencies": [
+    "BepInEx-BepInExPack-5.4.2305",
+    "REPOModding-MenuLib-2.6.3"
+  ]
+}

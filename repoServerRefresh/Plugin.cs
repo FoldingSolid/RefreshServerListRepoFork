@@ -1,96 +1,132 @@
 ﻿using BepInEx;
-using BepInEx.Logging;
-using HarmonyLib;
 using MenuLib;
-using Photon.Pun;
-using Photon.Realtime;
 using System;
 using System.Collections;
-using System.Collections.Generic;
 using System.Reflection;
 using UnityEngine;
 
 namespace repoServerRefresh
 {
-    [BepInPlugin(modGUID, modName, modVersion)]
-    public class Loader : BaseUnityPlugin
+    [BepInPlugin("Textured.ServerRefreshMod", "RepoServerRefreshFork", "1.0.101")]
+    [BepInDependency("nickklmao.menulib")]
+    public sealed class Loader : BaseUnityPlugin
     {
-        private const string modGUID = "Textured.ServerRefreshMod";
-        private const string modName = "Server Refresh Mod";
-        private const string modVersion = "1.0.0";
+        private const BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
+        private const float TimeoutSeconds = 30f;
+        private static readonly Type Page = typeof(MenuPageServerList);
+        private static readonly MethodInfo Fetch = Page.GetMethod("GetServerList", PrivateInstance, null, Type.EmptyTypes, null);
+        private static readonly FieldInfo Received = Page.GetField("receivedList", PrivateInstance);
+        private static readonly FieldInfo Busy = Page.GetField("searchInProgress", PrivateInstance);
+        private static readonly FieldInfo Search = Page.GetField("searchString", PrivateInstance);
+        private static readonly FieldInfo Rooms = Page.GetField("roomList", PrivateInstance);
+        private static readonly FieldInfo Filtered = Page.GetField("roomListSearched", PrivateInstance);
+        private static readonly FieldInfo PageSize = Page.GetField("pageRooms", PrivateInstance);
+        private static readonly FieldInfo CurrentPage = Page.GetField("pageCurrent", PrivateInstance);
+        private MenuPageServerList refreshing;
 
-        private readonly Harmony harmony = new Harmony(modGUID);
-        internal static ManualLogSource mls;
-
-        void Awake()
+        private void Awake()
         {
-            mls = BepInEx.Logging.Logger.CreateLogSource(modGUID);
-            mls.LogInfo("Server Refresh Mod - Loaded");
+            if (Fetch?.ReturnType != typeof(IEnumerator) || Received?.FieldType != typeof(bool) ||
+                Busy?.FieldType != typeof(bool) || Search?.FieldType != typeof(string) ||
+                Rooms == null || !typeof(IList).IsAssignableFrom(Rooms.FieldType) ||
+                Filtered == null || !typeof(IList).IsAssignableFrom(Filtered.FieldType) ||
+                PageSize?.FieldType != typeof(int) || CurrentPage?.FieldType != typeof(int))
+            {
+                Logger.LogError("Server browser API changed. Refresh button unavailable.");
+                return;
+            }
 
-            harmony.PatchAll();
-
-            // Inject the button into the server list menu using menuLib
             MenuAPI.AddElementToServerListMenu(parent =>
-            {
-                MenuAPI.CreateREPOButton("Refresh Servers", () =>
-                {
-                    var serverList = GameObject.FindObjectOfType<MenuPageServerList>();
-                    if (serverList != null && !serverList.IsInvoking("StartRefresh"))
-                    {
-                        MethodInfo method = typeof(MenuPageServerList)
-                            .GetMethod("GetServerList", BindingFlags.NonPublic | BindingFlags.Instance);
-                        serverList.StopAllCoroutines(); // stop any current refresh
-                        serverList.StartCoroutine(ForceServerRefresh(serverList));
-
-                        mls.LogInfo("Server list refresh triggered via button.");
-                    }
-                }, parent, localPosition: Vector2.zero);
-            });
+                MenuAPI.CreateREPOButton("Refresh Servers", () => RequestRefresh(parent), parent, Vector2.zero));
+            Logger.LogInfo("RepoServerRefreshFork loaded.");
         }
 
-        private static IEnumerator ForceServerRefresh(MenuPageServerList serverList)
+        private void RequestRefresh(Transform parent)
         {
-            // Destroy all existing server buttons
-            foreach (Transform child in serverList.serverElementParent)
-            {
-                UnityEngine.Object.Destroy(child.gameObject);
-            }
+            if (!parent || refreshing) return;
+            var page = parent.GetComponentInParent<MenuPageServerList>();
+            if (!page) page = UnityEngine.Object.FindFirstObjectByType<MenuPageServerList>();
+            if (!page || !page.isActiveAndEnabled || !page.serverElementParent || !page.loadingGraphics)
+                return;
 
-            // Clear existing room data
-            var roomListField = Traverse.Create(serverList).Field("roomList");
-            var roomListObj = roomListField.GetValue();
-            if (roomListObj is System.Collections.IList roomList)
-            {
-                roomList.Clear();
-            }
+            // The initial fetch and search both own the list until they finish.
+            if (!(bool)Received.GetValue(page) || (bool)Busy.GetValue(page)) return;
 
-            // Reset internal state
-            Traverse.Create(serverList).Field("receivedList").SetValue(false);
-
-            // Disconnect Photon and wait
-            PhotonNetwork.Disconnect();
-            while (PhotonNetwork.NetworkingClient.State != ClientState.Disconnected &&
-                   PhotonNetwork.NetworkingClient.State != ClientState.PeerCreated)
-            {
-                yield return null;
-            }
-
-            // Re-authenticate and reconnect
-            SteamManager.instance.SendSteamAuthTicket();
-            DataDirector.instance.PhotonSetRegion();
-            DataDirector.instance.PhotonSetVersion();
-            DataDirector.instance.PhotonSetAppId();
-            PhotonNetwork.ConnectUsingSettings();
-
-            // Wait until server list is received (room list updated and receivedList = true)
-            while (!Traverse.Create(serverList).Field("receivedList").GetValue<bool>())
-            {
-                yield return null;
-            }
-
-            // Start UpdatePage coroutine to rebuild UI
-            serverList.StartCoroutine("UpdatePage");
+            refreshing = page;
+            StartCoroutine(Refresh(page));
         }
 
+        private IEnumerator Refresh(MenuPageServerList page)
+        {
+            var query = (string)Search.GetValue(page) ?? string.Empty;
+            IEnumerator request = null;
+            bool started = false;
+            bool complete = false;
+            try
+            {
+                // Vanilla navigation checks this flag before starting a page transition.
+                Busy.SetValue(page, true);
+                yield return null;
+                if (!page || !page.isActiveAndEnabled) yield break;
+
+                // receivedList becomes true before the initial row animation finishes.
+                // Avoid modifying a collection still being enumerated by the game.
+                {
+                    int size = (int)PageSize.GetValue(page);
+                    var rows = (IList)(query.Length == 0 ? Rooms : Filtered).GetValue(page);
+                    int remaining = rows.Count - size * (int)CurrentPage.GetValue(page);
+                    int expected = Mathf.Clamp(remaining, 0, size);
+                    float until = Time.realtimeSinceStartup + 3f;
+                    while (page && page.isActiveAndEnabled && page.serverElementParent.childCount < expected)
+                    {
+                        if (Time.realtimeSinceStartup >= until)
+                        {
+                            Logger.LogWarning("Server list still changing. Try refreshing again.");
+                            yield break;
+                        }
+                        yield return null;
+                    }
+                    // The game yields for 0.1 seconds after creating each row.
+                    yield return new WaitForSecondsRealtime(0.12f);
+                }
+                if (!page || !page.isActiveAndEnabled) yield break;
+
+                request = (IEnumerator)Fetch.Invoke(page, null);
+                started = true;
+                Received.SetValue(page, false);
+                page.loadingGraphics.Reset();
+                foreach (Transform row in page.serverElementParent)
+                    Destroy(row.gameObject);
+
+                // OnRoomListUpdate replaces the old data. GetServerList creates the rows.
+                float deadline = Time.realtimeSinceStartup + TimeoutSeconds;
+                while (page && page.isActiveAndEnabled)
+                {
+                    if (Time.realtimeSinceStartup >= deadline)
+                    {
+                        Logger.LogWarning("Server refresh timed out. Restoring the previous list.");
+                        yield break;
+                    }
+                    if (!request.MoveNext())
+                    {
+                        complete = (bool)Received.GetValue(page);
+                        break;
+                    }
+                    yield return request.Current;
+                }
+            }
+            finally
+            {
+                refreshing = null;
+                if (page)
+                {
+                    Busy.SetValue(page, false);
+                    if (started && !complete) Received.SetValue(page, true);
+                    if (started && page.isActiveAndEnabled && (!complete || query.Length > 0))
+                        page.SetSearch(query);
+                }
+                (request as IDisposable)?.Dispose();
+            }
+        }
     }
 }
